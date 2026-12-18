@@ -1,0 +1,67 @@
+name: Verify and publish Windows installer
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+  schedule:
+    - cron: '23 4 * * *'
+permissions:
+  contents: write
+concurrency:
+  group: stable-installer
+  cancel-in-progress: false
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Check signed release, upload as a draft and publish only a complete installer
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          node --input-type=module <<'NODE'
+          import {execFileSync} from 'node:child_process';
+          import {createReadStream, statSync} from 'node:fs';
+          import {createHash, createPublicKey, verify} from 'node:crypto';
+          import assert from 'node:assert/strict';
+          const pub = createPublicKey({format:'jwk',key:{kty:'RSA',e:'AQAB',n:'0OpuNooRUih1gwi8rsiwRmvS_IPZ7hvuv12H8hakCeSJ9JfiixutLKzCY5HYkFtz4ecH08W_BeBVpFpVu5SRCd51GS_9HaWFht4dca2JtFFYCgHIpOYYnoN-sy4y0Zy8A8U82cyoCyIicl8_nbNi7IPWza8oc1qO7m3-eYSMabh1h0WQH1T15LiQK0U3SuAXD9voKlkkoldV9Q9yBZDikV2ymeK0hoDSiVH9i1fZFaEblPyx-2zzrJSxfzScfUMaFg-m2QVQVLD5-d328a3nxMiB_XERrCOScORslUGHJIULPyzNDHtGJ7WGgQFzkDu5ehSpaV9EkAB0bSIcVELDsM8pmqXGsCeR-iePFBozF7lzdIvr4NtVsBGVhGMsY1ugTNeeXwbIP0i-jFOkMpMUfLWVYQMARC9vekj2hMbzEIcZolL_E7VdREQtlb6SvORzCovHeJzGWk7bYhwyKaMnu2yd4NV6cai76vgiq4a6-RsXYZtYPmKtaRlzdeUvK3zh'}});
+          const file='PhantomTune-Setup.exe';
+          const gh=(...args)=>execFileSync('gh',args,{encoding:'utf8'}).trim();
+          const get=(path,...args)=>execFileSync('curl',['--silent','--show-error','--fail','--insecure',
+            '--pinnedpubkey','sha256//fVP1Y6dPr5QGPQd2SyiG03y+d2WLfbDeOcjanPwGaN8=',
+            '--max-time','600','--retry','3',...args,'https://5.189.177.218:8443/updates/'+path]);
+          function stable(){
+            const envelope=JSON.parse(get('stable','--max-filesize','32768'));
+            const bytes=Buffer.from(envelope.payload,'base64');
+            assert(verify('sha256',bytes,pub,Buffer.from(envelope.signature,'base64')),'Invalid update signature');
+            const m=JSON.parse(bytes);
+            assert.match(m.version,/^\d{1,5}\.\d{1,5}\.\d{1,5}$/);
+            assert.match(m.sha256,/^[0-9a-f]{64}$/i);
+            assert(Number.isSafeInteger(m.size) && m.size>0 && m.size<=1073741824);
+            return m;
+          }
+          const m=stable(), tag='v'+m.version, hash=m.sha256.toLowerCase();
+          const versions=JSON.parse(gh('release','list','--limit','100','--json','tagName,isDraft,isLatest'));
+          const existing=versions.find(x=>x.tagName===tag);
+          if(existing && !existing.isDraft){console.log('Already published '+tag);process.exit(0)}
+          const latest=versions.find(x=>x.isLatest);
+          const number=v=>v.slice(1).split('.').reduce((n,i)=>n*100000+Number(i),0);
+          if(latest)assert(number(tag)>number(latest.tagName),'Refusing older release');
+          get('windows/'+m.version,'--max-filesize',String(m.size),'--output',file);
+          assert.equal(statSync(file).size,m.size);
+          const h=createHash('sha256');
+          for await (const data of createReadStream(file))h.update(data);
+          assert.equal(h.digest('hex'),hash);
+          const notes='Windows x64 • '+(m.size/1048576).toFixed(1)+' MiB\n\nSHA-256\n\n    '+hash;
+          if(!existing)gh('release','create',tag,'--draft','--title','PhantomTune Studio '+m.version,'--notes',notes);
+          gh('release','upload',tag,file,'--clobber');
+          const assets=JSON.parse(gh('api','repos/{owner}/{repo}/releases?per_page=100')).find(x=>x.tag_name===tag && x.draft).assets;
+          assert.equal(assets.length,1);
+          assert.equal(assets[0].name,file);
+          assert.equal(assets[0].size,m.size);
+          assert.equal(assets[0].digest,'sha256:'+hash);
+          assert.deepEqual(stable(),m,'Release changed during transfer');
+          console.log(gh('release','edit',tag,'--draft=false','--latest','--notes',notes));
+          console.log('Published',tag,hash);
+          NODE
